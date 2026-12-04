@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
@@ -65,12 +66,14 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.music.bitchord.R
+import com.music.bitchord.data.innertube.Innertube
 import com.music.bitchord.data.model.PlaylistPrivacy
 import com.music.bitchord.data.model.ROW_ART_PX
 import com.music.bitchord.data.model.Song
@@ -78,8 +81,17 @@ import com.music.bitchord.data.model.UserPlaylist
 import com.music.bitchord.data.model.artworkAt
 import com.music.bitchord.ui.components.thumbnailBorder
 import com.music.bitchord.ui.icons.BitChordIcons
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import io.ktor.client.plugins.ResponseException
+import java.io.File
 import java.util.Locale
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Where a track goes: one of the account's playlists, or a new one.
@@ -118,6 +130,7 @@ fun PlaylistPickerSheet(
     offline: Boolean = false,
     headerTitle: String? = null,
     songs: List<Song> = emptyList(),
+    onPickUploadedSong: ((Song) -> Unit)? = null,
 ) {
     var creating by remember { mutableStateOf(startCreating) }
     // By id rather than by value: the list is re-fetched under an open sheet,
@@ -159,7 +172,11 @@ fun PlaylistPickerSheet(
         properties = ModalBottomSheetProperties(shouldDismissOnBackPress = false),
     ) {
         BackHandler {
-            if (creating && !startCreating) creating = false else closeAfter {}
+            when {
+                onPickUploadedSong != null -> closeAfter {}
+                creating && !startCreating -> creating = false
+                else -> closeAfter {}
+            }
         }
 
         Column(
@@ -167,7 +184,9 @@ fun PlaylistPickerSheet(
                 .fillMaxSize()
                 .statusBarsPadding(),
         ) {
-            if (creating) {
+            if (song != null && onPickUploadedSong != null) {
+                UploadLocalSongPanel(song, onBack = { closeAfter {} }, onPick = onPickUploadedSong)
+            } else if (creating) {
                 NewPlaylistForm(
                     // Nowhere to go back to when the sheet opened straight onto
                     // the form, so that bar closes it instead.
@@ -266,6 +285,190 @@ fun PlaylistPickerSheet(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun UploadLocalSongPanel(localSong: Song, onBack: () -> Unit, onPick: (Song) -> Unit) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val accountCookie = remember { Innertube.cookie }
+    var knownIds by remember { mutableStateOf<Set<String>?>(null) }
+    var found by remember { mutableStateOf<List<Song>>(emptyList()) }
+    var busy by remember { mutableStateOf(false) }
+    var uploaded by remember { mutableStateOf(false) }
+    var uploadConflict by remember { mutableStateOf(false) }
+    var checkingExisting by remember { mutableStateOf(false) }
+    var failure by remember { mutableStateOf<String?>(null) }
+
+    fun refresh(includeExisting: Boolean = false) {
+        if (busy) return
+        busy = true
+        failure = null
+        checkingExisting = includeExisting || uploadConflict
+        scope.launch {
+            var checkingLibrary = true
+            try {
+                if (accountCookie == null || accountCookie != Innertube.cookie) throw Innertube.NotSignedInException()
+                if (!uploaded && !checkingExisting) {
+                    knownIds = Innertube.recentPrivateUploads().mapTo(HashSet()) { it.videoId }
+                    checkingLibrary = false
+                    try {
+                        uploadLocalAudio(context, localSong)
+                        uploaded = true
+                    } catch (error: ResponseException) {
+                        if (error.response.status.value != 409) throw error
+                        // A conflict alone cannot prove which upload belongs to this file.
+                        uploadConflict = true
+                        checkingExisting = true
+                    }
+                    checkingLibrary = true
+                }
+                for (attempt in 0..5) {
+                    if (attempt > 0) delay(2000)
+                    if (accountCookie != Innertube.cookie) throw Innertube.NotSignedInException()
+                    val recent = Innertube.recentPrivateUploads()
+                    if (accountCookie != Innertube.cookie) throw Innertube.NotSignedInException()
+                    if (checkingExisting) {
+                        found = recent.sortedByDescending { it.matchesLocalMetadata(localSong) }
+                        break
+                    }
+                    found = recent.filter { it.videoId !in knownIds.orEmpty() }
+                    if (found.isNotEmpty()) break
+                }
+                if (!checkingExisting) {
+                    found.singleOrNull()?.takeIf { it.matchesLocalMetadata(localSong) }?.let(onPick)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                failure = when {
+                    error is LocalAudioUploadException -> context.getString(error.messageRes)
+                    error is Innertube.NotSignedInException -> context.getString(R.string.upload_song_sign_in)
+                    error is ResponseException -> context.getString(
+                        if (checkingLibrary) R.string.upload_song_library_http else R.string.upload_song_transfer_http,
+                        error.response.status.value,
+                    )
+                    else -> context.getString(
+                        if (checkingLibrary) R.string.upload_song_library_failed else R.string.upload_song_failed,
+                    )
+                }
+            } finally {
+                busy = false
+            }
+        }
+    }
+
+    LaunchedEffect(localSong.videoId) { refresh() }
+
+    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        IconButton(onClick = onBack) {
+            Icon(SfIcons.ArrowBack, contentDescription = stringResource(R.string.back))
+        }
+        Text(stringResource(R.string.upload_song_to_youtube_music), style = MaterialTheme.typography.titleMedium)
+    }
+    SheetTrackHeader(localSong)
+    HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
+    when {
+        busy -> {
+            Column(
+                modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp).padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterVertically),
+            ) {
+                CircularProgressIndicator(Modifier.size(26.dp), strokeWidth = 2.5.dp)
+                Text(
+                    text = stringResource(if (uploaded || checkingExisting) R.string.upload_song_waiting else R.string.upload_song_sending),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+        found.isNotEmpty() -> {
+            SheetHeading(stringResource(R.string.choose_uploaded_song))
+            LazyColumn(contentPadding = WindowInsets.navigationBars.asPaddingValues()) {
+                items(found, key = { it.videoId }) { song ->
+                    SheetTrackHeader(song, modifier = Modifier.clickable { onPick(song) })
+                }
+            }
+        }
+        else -> {
+            val message = failure ?: when {
+                uploadConflict -> stringResource(R.string.upload_song_conflict)
+                uploaded -> stringResource(R.string.upload_song_processing)
+                else -> null
+            }
+            if (message != null) {
+                Text(
+                    message,
+                    modifier = Modifier.padding(horizontal = 22.dp, vertical = 16.dp),
+                )
+            }
+            ActionRow(
+                icon = SfIcons.AddToPlaylist,
+                label = stringResource(if (uploaded || uploadConflict || failure != null) R.string.try_again else R.string.upload_song_to_youtube_music),
+                onClick = { refresh() },
+            )
+            if (uploaded && !uploadConflict) {
+                ActionRow(
+                    icon = Icons.Rounded.Search,
+                    label = stringResource(R.string.show_recent_uploads),
+                    onClick = { refresh(includeExisting = true) },
+                )
+            }
+        }
+    }
+}
+
+private fun Song.matchesLocalMetadata(localSong: Song): Boolean =
+    title.trim().equals(localSong.title.trim(), ignoreCase = true) &&
+        artist.isNotBlank() && artist.trim().equals(localSong.artist.trim(), ignoreCase = true) &&
+        (durationText == null || localSong.durationText == null || durationText == localSong.durationText)
+
+private class LocalAudioUploadException(val messageRes: Int) : Exception()
+
+private suspend fun uploadLocalAudio(context: Context, song: Song) = withContext(Dispatchers.IO) {
+    val uri = Uri.parse(requireNotNull(song.localUri))
+    if (uri.scheme != "content" && uri.scheme != "file") {
+        throw LocalAudioUploadException(R.string.upload_song_file_unreadable)
+    }
+    val resolver = context.contentResolver
+    val filename = if (uri.scheme == "file") uri.lastPathSegment else {
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) cursor.getString(0) else null
+        }
+    }
+    if (filename.isNullOrBlank()) throw LocalAudioUploadException(R.string.upload_song_file_unreadable)
+    val extension = filename.substringAfterLast('.', "").lowercase(Locale.ROOT)
+    if (extension !in setOf("mp3", "m4a", "wma", "flac", "ogg")) {
+        throw LocalAudioUploadException(R.string.upload_song_format_unsupported)
+    }
+    val temp = File.createTempFile("youtube-music-", ".audio", context.cacheDir)
+    try {
+        val original = try {
+            resolver.openInputStream(uri)
+        } catch (_: java.io.IOException) {
+            null
+        } catch (_: SecurityException) {
+            null
+        } ?: throw LocalAudioUploadException(R.string.upload_song_file_unreadable)
+        original.use { input ->
+            temp.outputStream().use { output ->
+                val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                var size = 0L
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    size += read
+                    if (size >= 314_572_800L) throw LocalAudioUploadException(R.string.upload_song_size_limit)
+                    output.write(buffer, 0, read)
+                }
+            }
+        }
+        if (temp.length() == 0L) throw LocalAudioUploadException(R.string.upload_song_file_unreadable)
+        Innertube.uploadPrivateTrack(temp, filename.substringBeforeLast('.') + "." + extension)
+    } finally {
+        temp.delete()
     }
 }
 
