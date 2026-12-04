@@ -463,6 +463,7 @@ class PlaybackService : MediaLibraryService() {
     private suspend fun completeAutoSongPage(
         firstPage: YtMusicRepository.SongPage,
         cookie: String?,
+        browseId: String,
     ): YtMusicRepository.SongPage? {
         val songs = firstPage.songs.toMutableList()
         val seen = HashSet<String>()
@@ -472,7 +473,7 @@ class PlaybackService : MediaLibraryService() {
             val token = continuation ?: break
             if (!seen.add(token)) return null
             val page = withTimeoutOrNull(4000L) {
-                YtMusicRepository.moreSongs(token).getOrNull()
+                YtMusicRepository.moreSongs(token, browseId).getOrNull()
             } ?: return null
             songs.addAll(page.songs)
             continuation = page.continuation
@@ -515,7 +516,7 @@ class PlaybackService : MediaLibraryService() {
         } catch (_: Exception) {
             null
         }
-        val songs = page?.let { completeAutoSongPage(it, cookie) }?.songs.orEmpty()
+        val songs = page?.let { completeAutoSongPage(it, cookie, YtMusicRepository.LIKED_MUSIC) }?.songs.orEmpty()
         if (songs.isNotEmpty()) {
             cachedLiked = SystemClock.elapsedRealtime() to songs
             cachedLikedCookie = cookie
@@ -3652,8 +3653,9 @@ class PlaybackService : MediaLibraryService() {
             var failures = 0
             while (isActive && boundedContextToken == contextToken) {
                 val request = boundedContextRegistry.claimContinuation(contextToken) ?: return@launch
+                val browseId = boundedContextSource?.id
                 val page = withContext(Dispatchers.IO) {
-                    YtMusicRepository.moreSongs(request.continuationToken).getOrNull()
+                    YtMusicRepository.moreSongs(request.continuationToken, browseId).getOrNull()
                 }
                 if (page == null) {
                     // fail() leaves the token claimable. A single dropped
@@ -9828,7 +9830,7 @@ class PlaybackService : MediaLibraryService() {
                                 YtMusicRepository.browseSongs(browseId).getOrNull()
                                     ?: if (browseId != id) YtMusicRepository.browseSongs(id).getOrNull() else null
                             }
-                            val songPage = firstPage?.let { completeAutoSongPage(it, cookie) }
+                            val songPage = firstPage?.let { completeAutoSongPage(it, cookie, browseId) }
                             if (songPage == null) listOf(
                                 createInfoItem(
                                     "msg:unavailable",
