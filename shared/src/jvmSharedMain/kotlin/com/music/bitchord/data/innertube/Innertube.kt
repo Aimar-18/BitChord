@@ -22,6 +22,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.Url
 import io.ktor.http.content.OutgoingContent
 import io.ktor.http.contentType
+import io.ktor.http.formUrlEncode
 import io.ktor.http.withCharset
 import io.ktor.serialization.kotlinx.json.json
 import io.ktor.util.cio.readChannel
@@ -282,6 +283,17 @@ object Innertube {
      */
     @Volatile
     private var channelOverride: ChannelSelection? = null
+
+    /**
+     * Who requests are made as: the signed-in [cookie], plus the channel when one
+     * was chosen. Null exactly when [cookie] is. Switching profile keeps the cookie
+     * and changes only the channel, so anything keyed on the cookie alone (the car's
+     * cached lists, its browse rows) could not tell two profiles apart. The session
+     * scope fetched in the background is left out on purpose: it fills in after the
+     * first request, which would make every earlier key look like another account.
+     */
+    val identity: String?
+        get() = cookie?.let { c -> channelOverride?.let { "$c|${it.pageId}|${it.dataSyncId}" } ?: c }
 
     /**
      * Act as this channel from now on; both null goes back to the shell's
@@ -961,12 +973,23 @@ object Innertube {
 
     private val uploadClient by lazy { client.config { followRedirects = false } }
 
-    suspend fun uploadPrivateTrack(file: File, filename: String) {
-        requireSession()
+    class PrivateUploadSession internal constructor(
+        internal val credentials: String,
+        internal val channel: ChannelSelection?,
+    ) {
+        fun isCurrent(): Boolean = credentials == cookie && channel === channelOverride
+    }
+
+    fun privateUploadSession(): PrivateUploadSession? = cookie?.let { PrivateUploadSession(it, channelOverride) }
+
+    suspend fun uploadPrivateTrack(file: File, filename: String, listener: PrivateUploadSession) {
+        if (!listener.isCurrent()) throw NotSignedInException()
         ensureSessionScope()
-        val credentials = cookie ?: throw NotSignedInException()
-        val authUser = authUserFor(scope)
-        val pageId = pageIdFor(scope)
+        if (!listener.isCurrent()) throw NotSignedInException()
+        val credentials = listener.credentials
+        val session = scope
+        val authUser = listener.channel?.authUser ?: session?.authUser ?: "0"
+        val pageId = if (listener.channel != null) listener.channel.pageId else session?.pageId
         val authorization = sapisidFrom(credentials)?.let { sapisidHash(it) }
             ?: throw NotSignedInException()
         val size = file.length()
@@ -989,12 +1012,12 @@ object Innertube {
             header("X-Goog-Upload-Command", "start")
             header("X-Goog-Upload-Header-Content-Length", size)
             contentType(uploadContentType)
-            setBody("filename=$filename".encodeToByteArray())
+            setBody(listOf("filename" to filename).formUrlEncode().encodeToByteArray())
         }
         val sessionUrl = Url(checkNotNull(start.headers["X-Goog-Upload-URL"]))
         check(sessionUrl.protocol.name == "https" && sessionUrl.host == "upload.youtube.com")
         fun requireSameAccount() {
-            if (cookie != credentials || authUserFor(scope) != authUser || pageIdFor(scope) != pageId) {
+            if (!listener.isCurrent() || authUserFor(scope) != authUser || pageIdFor(scope) != pageId) {
                 throw NotSignedInException()
             }
         }
@@ -1040,14 +1063,7 @@ object Innertube {
                 throw conflict
             }
             val received = status.headers["X-Goog-Upload-Size-Received"]?.toLongOrNull()
-            when (status.headers["X-Goog-Upload-Status"]) {
-                "final" -> if (received != size) throw conflict
-                "active" -> {
-                    if (received == null || received !in 1L..size) throw conflict
-                    sendRemaining(received)
-                }
-                else -> throw conflict
-            }
+            if (!resumePrivateUpload(status.headers["X-Goog-Upload-Status"], received, size, ::sendRemaining)) throw conflict
         }
         requireSameAccount()
     }

@@ -52,6 +52,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -73,6 +74,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.music.bitchord.R
+import com.music.bitchord.data.LocalUploadRecovery
 import com.music.bitchord.data.innertube.Innertube
 import com.music.bitchord.data.model.PlaylistPrivacy
 import com.music.bitchord.data.model.ROW_ART_PX
@@ -89,7 +91,9 @@ import java.io.File
 import java.util.Locale
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -130,6 +134,7 @@ fun PlaylistPickerSheet(
     offline: Boolean = false,
     headerTitle: String? = null,
     songs: List<Song> = emptyList(),
+    uploadListenerKey: String? = null,
     onPickUploadedSong: ((Song) -> Unit)? = null,
 ) {
     var creating by remember { mutableStateOf(startCreating) }
@@ -185,7 +190,9 @@ fun PlaylistPickerSheet(
                 .statusBarsPadding(),
         ) {
             if (song != null && onPickUploadedSong != null) {
-                UploadLocalSongPanel(song, onBack = { closeAfter {} }, onPick = onPickUploadedSong)
+                key(uploadListenerKey, song.localUri, song.videoId) {
+                    UploadLocalSongPanel(song, uploadListenerKey, onBack = { closeAfter {} }, onPick = onPickUploadedSong)
+                }
             } else if (creating) {
                 NewPlaylistForm(
                     // Nowhere to go back to when the sheet opened straight onto
@@ -289,56 +296,91 @@ fun PlaylistPickerSheet(
 }
 
 @Composable
-private fun UploadLocalSongPanel(localSong: Song, onBack: () -> Unit, onPick: (Song) -> Unit) {
+private fun UploadLocalSongPanel(
+    localSong: Song,
+    listenerKey: String?,
+    onBack: () -> Unit,
+    onPick: (Song) -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val accountCookie = remember { Innertube.cookie }
-    var knownIds by remember { mutableStateOf<Set<String>?>(null) }
+    val uploadSession = remember { Innertube.privateUploadSession() }
+    val recovery = remember(listenerKey, localSong.localUri) {
+        val uri = localSong.localUri
+        if (listenerKey != null && uri != null) LocalUploadRecovery(context, listenerKey, uri) else null
+    }
     var found by remember { mutableStateOf<List<Song>>(emptyList()) }
     var busy by remember { mutableStateOf(false) }
     var uploaded by remember { mutableStateOf(false) }
+    var transferAttempted by remember { mutableStateOf(false) }
+    var checkedAttemptId by remember { mutableStateOf<String?>(null) }
     var uploadConflict by remember { mutableStateOf(false) }
     var checkingExisting by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf<String?>(null) }
 
-    fun refresh(includeExisting: Boolean = false) {
+    fun pick(song: Song) {
+        if (uploadSession?.isCurrent() == true) {
+            onPick(song)
+        } else {
+            found = emptyList()
+            failure = context.getString(R.string.upload_song_sign_in)
+        }
+    }
+
+    fun refresh(includeExisting: Boolean = false, resend: Boolean = false) {
         if (busy) return
+        val resendAttemptId = checkedAttemptId.takeIf { resend }
+        checkedAttemptId = null
         busy = true
         failure = null
-        checkingExisting = includeExisting || uploadConflict
+        found = emptyList()
         scope.launch {
             var checkingLibrary = true
             try {
-                if (accountCookie == null || accountCookie != Innertube.cookie) throw Innertube.NotSignedInException()
-                if (!uploaded && !checkingExisting) {
-                    knownIds = Innertube.recentPrivateUploads().mapTo(HashSet()) { it.videoId }
+                if (recovery == null || uploadSession == null || !uploadSession.isCurrent()) {
+                    throw Innertube.NotSignedInException()
+                }
+                var previous = withContext(Dispatchers.IO) { recovery.read() }
+                transferAttempted = previous != null
+                uploaded = previous?.status == LocalUploadRecovery.Status.SENT
+                uploadConflict = previous?.status == LocalUploadRecovery.Status.CONFLICT
+                val send = !includeExisting && (previous == null || previous.id == resendAttemptId)
+                checkingExisting = !send
+                if (send) {
+                    val knownIds = Innertube.recentPrivateUploads().mapTo(HashSet()) { it.videoId }
+                    if (!uploadSession.isCurrent()) throw Innertube.NotSignedInException()
                     checkingLibrary = false
                     try {
-                        uploadLocalAudio(context, localSong)
-                        uploaded = true
+                        uploadLocalAudio(context, localSong, uploadSession, recovery, previous, knownIds)
                     } catch (error: ResponseException) {
                         if (error.response.status.value != 409) throw error
                         // A conflict alone cannot prove which upload belongs to this file.
-                        uploadConflict = true
                         checkingExisting = true
+                    } finally {
+                        previous = withContext(Dispatchers.IO) { recovery.read() }
+                        transferAttempted = previous != null
+                        uploaded = previous?.status == LocalUploadRecovery.Status.SENT
+                        uploadConflict = previous?.status == LocalUploadRecovery.Status.CONFLICT
                     }
                     checkingLibrary = true
                 }
+                var candidates = emptyList<Song>()
                 for (attempt in 0..5) {
                     if (attempt > 0) delay(2000)
-                    if (accountCookie != Innertube.cookie) throw Innertube.NotSignedInException()
+                    if (!uploadSession.isCurrent()) throw Innertube.NotSignedInException()
                     val recent = Innertube.recentPrivateUploads()
-                    if (accountCookie != Innertube.cookie) throw Innertube.NotSignedInException()
-                    if (checkingExisting) {
-                        found = recent.sortedByDescending { it.matchesLocalMetadata(localSong) }
+                    if (!uploadSession.isCurrent()) throw Innertube.NotSignedInException()
+                    if (includeExisting) {
+                        candidates = recent.sortedByDescending { it.matchesLocalMetadata(localSong) }
                         break
                     }
-                    found = recent.filter { it.videoId !in knownIds.orEmpty() }
-                    if (found.isNotEmpty()) break
+                    val newUploads = recent.filter { it.videoId !in previous?.previousIds.orEmpty() }
+                    candidates = (if (uploadConflict) recent else newUploads)
+                        .filter { it.matchesLocalMetadata(localSong) }
+                    if (candidates.isNotEmpty()) break
                 }
-                if (!checkingExisting) {
-                    found.singleOrNull()?.takeIf { it.matchesLocalMetadata(localSong) }?.let(onPick)
-                }
+                found = candidates
+                checkedAttemptId = previous?.id
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
@@ -359,7 +401,7 @@ private fun UploadLocalSongPanel(localSong: Song, onBack: () -> Unit, onPick: (S
         }
     }
 
-    LaunchedEffect(localSong.videoId) { refresh() }
+    LaunchedEffect(recovery, localSong.videoId) { refresh() }
 
     Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
         IconButton(onClick = onBack) {
@@ -367,7 +409,7 @@ private fun UploadLocalSongPanel(localSong: Song, onBack: () -> Unit, onPick: (S
         }
         Text(stringResource(R.string.upload_song_to_youtube_music), style = MaterialTheme.typography.titleMedium)
     }
-    SheetTrackHeader(localSong)
+    SheetTrackHeader(localSong, subtitle = localSong.uploadSubtitle())
     HorizontalDivider(thickness = 0.5.dp, color = MaterialTheme.colorScheme.outline)
     when {
         busy -> {
@@ -388,7 +430,14 @@ private fun UploadLocalSongPanel(localSong: Song, onBack: () -> Unit, onPick: (S
             SheetHeading(stringResource(R.string.choose_uploaded_song))
             LazyColumn(contentPadding = WindowInsets.navigationBars.asPaddingValues()) {
                 items(found, key = { it.videoId }) { song ->
-                    SheetTrackHeader(song, modifier = Modifier.clickable { onPick(song) })
+                    SheetTrackHeader(song, modifier = Modifier.clickable { pick(song) }, subtitle = song.uploadSubtitle())
+                }
+                item {
+                    ActionRow(
+                        icon = Icons.Rounded.Search,
+                        label = stringResource(R.string.show_recent_uploads),
+                        onClick = { refresh(includeExisting = true) },
+                    )
                 }
             }
         }
@@ -396,6 +445,7 @@ private fun UploadLocalSongPanel(localSong: Song, onBack: () -> Unit, onPick: (S
             val message = failure ?: when {
                 uploadConflict -> stringResource(R.string.upload_song_conflict)
                 uploaded -> stringResource(R.string.upload_song_processing)
+                transferAttempted -> stringResource(R.string.upload_song_status_unknown)
                 else -> null
             }
             if (message != null) {
@@ -406,28 +456,50 @@ private fun UploadLocalSongPanel(localSong: Song, onBack: () -> Unit, onPick: (S
             }
             ActionRow(
                 icon = SfIcons.AddToPlaylist,
-                label = stringResource(if (uploaded || uploadConflict || failure != null) R.string.try_again else R.string.upload_song_to_youtube_music),
+                label = stringResource(
+                    if (transferAttempted) R.string.upload_song_check_again
+                    else if (failure != null) R.string.try_again else R.string.upload_song_to_youtube_music,
+                ),
                 onClick = { refresh() },
             )
-            if (uploaded && !uploadConflict) {
+            if (transferAttempted) {
                 ActionRow(
                     icon = Icons.Rounded.Search,
                     label = stringResource(R.string.show_recent_uploads),
                     onClick = { refresh(includeExisting = true) },
                 )
             }
+            if (transferAttempted && checkedAttemptId != null) {
+                ActionRow(
+                    icon = SfIcons.AddToPlaylist,
+                    label = stringResource(R.string.upload_song_resend),
+                    onClick = { refresh(resend = true) },
+                )
+            }
         }
     }
 }
 
-private fun Song.matchesLocalMetadata(localSong: Song): Boolean =
+private fun Song.uploadSubtitle(): String =
+    listOfNotNull(artist, albumName, durationText).filter { it.isNotBlank() }.joinToString(" · ")
+
+internal fun Song.matchesLocalMetadata(localSong: Song): Boolean =
     title.trim().equals(localSong.title.trim(), ignoreCase = true) &&
         artist.isNotBlank() && artist.trim().equals(localSong.artist.trim(), ignoreCase = true) &&
+        (albumName.isNullOrBlank() || localSong.albumName.isNullOrBlank() ||
+            albumName?.trim().equals(localSong.albumName?.trim(), ignoreCase = true)) &&
         (durationText == null || localSong.durationText == null || durationText == localSong.durationText)
 
 private class LocalAudioUploadException(val messageRes: Int) : Exception()
 
-private suspend fun uploadLocalAudio(context: Context, song: Song) = withContext(Dispatchers.IO) {
+private suspend fun uploadLocalAudio(
+    context: Context,
+    song: Song,
+    uploadSession: Innertube.PrivateUploadSession,
+    recovery: LocalUploadRecovery,
+    previous: LocalUploadRecovery.Attempt?,
+    previousIds: Set<String>,
+) = withContext(Dispatchers.IO) {
     val uri = Uri.parse(requireNotNull(song.localUri))
     if (uri.scheme != "content" && uri.scheme != "file") {
         throw LocalAudioUploadException(R.string.upload_song_file_unreadable)
@@ -457,6 +529,7 @@ private suspend fun uploadLocalAudio(context: Context, song: Song) = withContext
                 val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
                 var size = 0L
                 while (true) {
+                    currentCoroutineContext().ensureActive()
                     val read = input.read(buffer)
                     if (read < 0) break
                     size += read
@@ -466,7 +539,15 @@ private suspend fun uploadLocalAudio(context: Context, song: Song) = withContext
             }
         }
         if (temp.length() == 0L) throw LocalAudioUploadException(R.string.upload_song_file_unreadable)
-        Innertube.uploadPrivateTrack(temp, filename.substringBeforeLast('.') + "." + extension)
+        if (!uploadSession.isCurrent()) throw Innertube.NotSignedInException()
+        val attempt = recovery.start(previous, previousIds)
+        try {
+            Innertube.uploadPrivateTrack(temp, filename.substringBeforeLast('.') + "." + extension, uploadSession)
+            recovery.finish(attempt, LocalUploadRecovery.Status.SENT)
+        } catch (error: ResponseException) {
+            if (error.response.status.value == 409) recovery.finish(attempt, LocalUploadRecovery.Status.CONFLICT)
+            throw error
+        }
     } finally {
         temp.delete()
     }
